@@ -1,0 +1,60 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+src/*.js
+src/*.js.map
+src/*.d.ts
+src/*.d.ts.map
+
+# Environment variables & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+
+# Runtime uploads & generated TTS audio
+uploads/
+.tts-jobs.json
+*.wav
+*.mp3
+*.webm
+*.ogg
+*.m4a
+
+# Python & Meta MMS-TTS virtual environment / caches
+.venv/
+.venv-tts/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.cache/
+huggingface/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Coverage / temp
+coverage/
+tmp/
+temp/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.sw?
