@@ -1207,7 +1207,11 @@ app.get("/missions", async (c) => {
   return c.json(res.rows);
 });
 
-const port = Number(process.env.PORT || 8000);
-serve({ fetch: app.fetch, port }, (info) => {
-  console.log(`NusaBahasa API berjalan di http://localhost:${info.port}`);
-});
+if (!process.env.VERCEL) {
+  const port = Number(process.env.PORT || 8000);
+  serve({ fetch: app.fetch, port }, (info) => {
+    console.log(`NusaBahasa API berjalan di http://localhost:${info.port}`);
+  });
+}
+
+export default app;
