@@ -325,9 +325,9 @@ app.post("/auth/register", authRateLimit, async (c) => {
         email,
         expires_in_minutes: OTP_EXPIRES_MINUTES,
         message:
-          sendResult.provider === "resend"
-            ? `Kode verifikasi 6 digit telah dikirim ke ${email}.`
-            : `Mode dev: kode verifikasi dicetak di log server (RESEND_API_KEY belum diset).`,
+          sendResult.provider === "dev-log"
+            ? `Mode dev: kode verifikasi dicetak di log server (SMTP/Resend belum diset).`
+            : `Kode verifikasi 6 digit telah dikirim ke ${email}.`,
         ...(process.env.NODE_ENV !== "production" &&
         sendResult.provider === "dev-log"
           ? { dev_preview_code: otpCode }
@@ -529,9 +529,9 @@ app.post("/auth/resend-verification", authRateLimit, async (c) => {
     ok: true,
     expires_in_minutes: OTP_EXPIRES_MINUTES,
     message:
-      sendResult.provider === "resend"
-        ? `Kode verifikasi baru telah dikirim ke ${email}.`
-        : "Mode dev: kode verifikasi baru dicetak di log server.",
+      sendResult.provider === "dev-log"
+        ? "Mode dev: kode verifikasi baru dicetak di log server."
+        : `Kode verifikasi baru telah dikirim ke ${email}.`,
     ...(process.env.NODE_ENV !== "production" &&
     sendResult.provider === "dev-log"
       ? { dev_preview_code: otpCode }
