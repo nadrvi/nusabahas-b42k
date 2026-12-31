@@ -1,3 +1,4 @@
+import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import type { Context, MiddlewareHandler } from 'hono';
 
 interface RateBucket {
@@ -102,4 +103,50 @@ export function verifyAudioMagicBytes(bytes: Uint8Array, ext: string): boolean {
     default:
       return false;
   }
+}
+
+const COMMON_WEAK_PASSWORDS = new Set([
+  'password',
+  'password1',
+  'password123',
+  'password123!',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'qwerty123',
+  'qwerty123!',
+  'admin123',
+  'admin123!',
+  'nusabahasa',
+  'nusabahasa123',
+]);
+
+export function validateStrongPassword(password: string): string | null {
+  if (password.length < 8) return 'Password minimal 8 karakter.';
+  if (password.length > 128) return 'Password maksimal 128 karakter.';
+  if (!/[a-z]/.test(password)) return 'Password wajib memuat huruf kecil (a-z).';
+  if (!/[A-Z]/.test(password)) return 'Password wajib memuat huruf besar (A-Z).';
+  if (!/[0-9]/.test(password)) return 'Password wajib memuat angka (0-9).';
+  if (!/[^A-Za-z0-9]/.test(password)) {
+    return 'Password wajib memuat simbol khusus (mis. !@#$%^&*).';
+  }
+  if (COMMON_WEAK_PASSWORDS.has(password.toLowerCase())) {
+    return 'Password terlalu umum. Gunakan kombinasi yang lebih unik.';
+  }
+  return null;
+}
+
+export function generateOtpCode(): string {
+  return String(randomInt(100000, 1000000));
+}
+
+export function hashOtpCode(email: string, code: string): string {
+  return createHash('sha256')
+    .update(`${email.trim().toLowerCase()}:${code.trim()}`)
+    .digest('hex');
+}
+
+export function safeCompareHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }

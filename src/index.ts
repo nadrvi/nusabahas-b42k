@@ -23,7 +23,16 @@ import {
   type ClientPlatform,
   type UserRole,
 } from "./auth.js";
-import { parseSafeInt, rateLimit, verifyAudioMagicBytes } from "./security.js";
+import {
+  generateOtpCode,
+  hashOtpCode,
+  parseSafeInt,
+  rateLimit,
+  safeCompareHex,
+  validateStrongPassword,
+  verifyAudioMagicBytes,
+} from "./security.js";
+import { sendVerificationEmail } from "./email.js";
 
 type Variables = { user: AuthPayload };
 const app = new Hono<{ Variables: Variables }>();
@@ -200,10 +209,22 @@ app.get("/", (c) => c.json({ name: "NusaBahasa API", status: "ok" }));
 app.get("/health", (c) => c.json({ status: "ok" }));
 
 // --- AUTH ---
+const OTP_EXPIRES_MINUTES = 15;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_SECONDS = 60;
+
 const registerSchema = z.object({
-  name: z.string().trim().min(2).max(100),
-  email: z.string().trim().email().max(254),
-  password: z.string().min(8, "Password minimal 8 karakter").max(128),
+  name: z.string().trim().min(2, "Nama minimal 2 karakter").max(100),
+  email: z
+    .string()
+    .trim()
+    .email("Format email tidak valid.")
+    .max(254)
+    .refine(
+      (v) => /^[^@\s]+@[^@\s.]+\.[^@\s]{2,}$/.test(v),
+      "Domain email tidak valid.",
+    ),
+  password: z.string().min(1).max(128),
 });
 
 app.post("/auth/register", authRateLimit, async (c) => {
@@ -223,31 +244,299 @@ app.post("/auth/register", authRateLimit, async (c) => {
     );
   }
 
+  const pwError = validateStrongPassword(parsed.data.password);
+  if (pwError) {
+    return c.json({ detail: pwError }, 422);
+  }
+
   const email = parsed.data.email.toLowerCase();
   const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+  const otpCode = generateOtpCode();
+  const otpHash = hashOtpCode(email, otpCode);
+  const expiresAt = new Date(Date.now() + OTP_EXPIRES_MINUTES * 60 * 1000);
 
   try {
-    const result = await pool.query(
-      `INSERT INTO users (name, email, password_hash)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, email, role, status, created_at`,
-      [parsed.data.name, email, passwordHash],
+    const existingRes = await pool.query(
+      `SELECT id, email_verified, email_verification_sent_at FROM users WHERE email = $1`,
+      [email],
     );
-    const user = result.rows[0];
-    const tokens = await issueSession(user, "mobile");
-    return c.json({ user, ...tokens }, 201);
+    const existing = existingRes.rows[0];
+
+    if (existing?.email_verified) {
+      return c.json(
+        { detail: "Email sudah terdaftar. Silakan masuk atau gunakan email lain." },
+        409,
+      );
+    }
+
+    if (existing && !existing.email_verified) {
+      // Perbarui data pendaftaran yang belum terverifikasi (hargai cooldown kirim ulang)
+      const lastSentMs = existing.email_verification_sent_at
+        ? new Date(existing.email_verification_sent_at).getTime()
+        : 0;
+      const waitSec = Math.ceil(
+        (lastSentMs + OTP_RESEND_COOLDOWN_SECONDS * 1000 - Date.now()) / 1000,
+      );
+      if (waitSec > 0) {
+        return c.json(
+          {
+            detail: `Kode verifikasi sudah dikirim. Tunggu ${waitSec} detik sebelum mengirim ulang.`,
+            requires_verification: true,
+            email,
+            retry_after_seconds: waitSec,
+          },
+          429,
+        );
+      }
+
+      await pool.query(
+        `UPDATE users
+         SET name = $1,
+             password_hash = $2,
+             email_verification_code_hash = $3,
+             email_verification_expires_at = $4,
+             email_verification_attempts = 0,
+             email_verification_sent_at = NOW()
+         WHERE id = $5`,
+        [parsed.data.name, passwordHash, otpHash, expiresAt, existing.id],
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO users (
+           name, email, password_hash, email_verified,
+           email_verification_code_hash, email_verification_expires_at,
+           email_verification_attempts, email_verification_sent_at
+         )
+         VALUES ($1, $2, $3, FALSE, $4, $5, 0, NOW())`,
+        [parsed.data.name, email, passwordHash, otpHash, expiresAt],
+      );
+    }
+
+    const sendResult = await sendVerificationEmail({
+      to: email,
+      name: parsed.data.name,
+      code: otpCode,
+      expiresMinutes: OTP_EXPIRES_MINUTES,
+    });
+
+    return c.json(
+      {
+        requires_verification: true,
+        email,
+        expires_in_minutes: OTP_EXPIRES_MINUTES,
+        message:
+          sendResult.provider === "resend"
+            ? `Kode verifikasi 6 digit telah dikirim ke ${email}.`
+            : `Mode dev: kode verifikasi dicetak di log server (RESEND_API_KEY belum diset).`,
+        ...(process.env.NODE_ENV !== "production" &&
+        sendResult.provider === "dev-log"
+          ? { dev_preview_code: otpCode }
+          : {}),
+      },
+      201,
+    );
   } catch (err: unknown) {
     if ((err as { code?: string }).code === "23505") {
       return c.json(
         {
           detail:
-            "Email sudah terdaftar. Silakan login atau gunakan email lain.",
+            "Email sudah terdaftar. Silakan masuk atau gunakan email lain.",
         },
         409,
       );
     }
-    return c.json({ detail: "Gagal membuat akun." }, 500);
+    console.error("[Register error]", err);
+    return c.json(
+      {
+        detail:
+          err instanceof Error
+            ? err.message
+            : "Gagal membuat akun atau mengirim email verifikasi.",
+      },
+      500,
+    );
   }
+});
+
+const verifyEmailSchema = z.object({
+  email: z.string().trim().email("Format email tidak valid.").max(254),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, "Kode verifikasi harus 6 digit angka."),
+});
+
+app.post("/auth/verify-email", authRateLimit, async (c) => {
+  const requestedPlatform = resolveClientPlatform(c) ?? "mobile";
+  if (requestedPlatform !== "mobile") {
+    return c.json(
+      { detail: "Verifikasi email hanya tersedia melalui Aplikasi Pengguna (Mobile)." },
+      403,
+    );
+  }
+
+  const parsed = verifyEmailSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  if (!parsed.success) {
+    return c.json(
+      { detail: parsed.error.issues[0]?.message ?? "Data tidak valid." },
+      422,
+    );
+  }
+
+  const email = parsed.data.email.toLowerCase();
+  const res = await pool.query(
+    `SELECT id, name, email, role, status, created_at,
+            email_verified, email_verification_code_hash,
+            email_verification_expires_at, email_verification_attempts
+     FROM users WHERE email = $1`,
+    [email],
+  );
+  const row = res.rows[0];
+  if (!row) {
+    return c.json({ detail: "Kode verifikasi tidak valid." }, 400);
+  }
+  if (row.email_verified) {
+    return c.json(
+      { detail: "Email sudah terverifikasi. Silakan langsung masuk." },
+      409,
+    );
+  }
+  if (
+    !row.email_verification_code_hash ||
+    !row.email_verification_expires_at ||
+    new Date(row.email_verification_expires_at).getTime() < Date.now()
+  ) {
+    return c.json(
+      { detail: "Kode verifikasi sudah kedaluwarsa. Silakan kirim ulang kode baru." },
+      400,
+    );
+  }
+  if ((row.email_verification_attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
+    return c.json(
+      { detail: "Terlalu banyak percobaan salah. Silakan kirim ulang kode baru." },
+      429,
+    );
+  }
+
+  const expectedHash = String(row.email_verification_code_hash);
+  const actualHash = hashOtpCode(email, parsed.data.code);
+  if (!safeCompareHex(expectedHash, actualHash)) {
+    await pool.query(
+      `UPDATE users SET email_verification_attempts = email_verification_attempts + 1 WHERE id = $1`,
+      [row.id],
+    );
+    const remaining = Math.max(
+      0,
+      OTP_MAX_ATTEMPTS - ((row.email_verification_attempts ?? 0) + 1),
+    );
+    return c.json(
+      {
+        detail:
+          remaining > 0
+            ? `Kode verifikasi salah. Sisa percobaan: ${remaining}.`
+            : "Terlalu banyak percobaan salah. Silakan kirim ulang kode baru.",
+      },
+      400,
+    );
+  }
+
+  const updated = await pool.query(
+    `UPDATE users
+     SET email_verified = TRUE,
+         email_verification_code_hash = NULL,
+         email_verification_expires_at = NULL,
+         email_verification_attempts = 0
+     WHERE id = $1
+     RETURNING id, name, email, role, status, created_at`,
+    [row.id],
+  );
+  const user = updated.rows[0];
+  const tokens = await issueSession(user, "mobile");
+  return c.json({ ok: true, user, ...tokens });
+});
+
+const resendVerificationSchema = z.object({
+  email: z.string().trim().email("Format email tidak valid.").max(254),
+});
+
+app.post("/auth/resend-verification", authRateLimit, async (c) => {
+  const parsed = resendVerificationSchema.safeParse(
+    await c.req.json().catch(() => ({})),
+  );
+  if (!parsed.success) {
+    return c.json(
+      { detail: parsed.error.issues[0]?.message ?? "Email tidak valid." },
+      422,
+    );
+  }
+
+  const email = parsed.data.email.toLowerCase();
+  const res = await pool.query(
+    `SELECT id, name, email_verified, email_verification_sent_at
+     FROM users WHERE email = $1`,
+    [email],
+  );
+  const row = res.rows[0];
+
+  // Respons generik agar tidak membocorkan daftar email terdaftar
+  if (!row || row.email_verified) {
+    return c.json({
+      ok: true,
+      message: "Jika email belum terverifikasi, kode baru telah dikirim.",
+    });
+  }
+
+  const lastSentMs = row.email_verification_sent_at
+    ? new Date(row.email_verification_sent_at).getTime()
+    : 0;
+  const waitSec = Math.ceil(
+    (lastSentMs + OTP_RESEND_COOLDOWN_SECONDS * 1000 - Date.now()) / 1000,
+  );
+  if (waitSec > 0) {
+    return c.json(
+      {
+        detail: `Tunggu ${waitSec} detik sebelum meminta kode baru.`,
+        retry_after_seconds: waitSec,
+      },
+      429,
+    );
+  }
+
+  const otpCode = generateOtpCode();
+  const otpHash = hashOtpCode(email, otpCode);
+  const expiresAt = new Date(Date.now() + OTP_EXPIRES_MINUTES * 60 * 1000);
+
+  await pool.query(
+    `UPDATE users
+     SET email_verification_code_hash = $1,
+         email_verification_expires_at = $2,
+         email_verification_attempts = 0,
+         email_verification_sent_at = NOW()
+     WHERE id = $3`,
+    [otpHash, expiresAt, row.id],
+  );
+
+  const sendResult = await sendVerificationEmail({
+    to: email,
+    name: row.name,
+    code: otpCode,
+    expiresMinutes: OTP_EXPIRES_MINUTES,
+  });
+
+  return c.json({
+    ok: true,
+    expires_in_minutes: OTP_EXPIRES_MINUTES,
+    message:
+      sendResult.provider === "resend"
+        ? `Kode verifikasi baru telah dikirim ke ${email}.`
+        : "Mode dev: kode verifikasi baru dicetak di log server.",
+    ...(process.env.NODE_ENV !== "production" &&
+    sendResult.provider === "dev-log"
+      ? { dev_preview_code: otpCode }
+      : {}),
+  });
 });
 
 app.post("/auth/login", authRateLimit, async (c) => {
@@ -266,7 +555,7 @@ app.post("/auth/login", authRateLimit, async (c) => {
   const password = body.password ?? "";
 
   const result = await pool.query(
-    `SELECT id, name, email, role, status, password_hash, created_at
+    `SELECT id, name, email, role, status, email_verified, password_hash, created_at
      FROM users WHERE email = $1`,
     [email],
   );
@@ -283,7 +572,19 @@ app.post("/auth/login", authRateLimit, async (c) => {
     return c.json({ detail: getPlatformMismatchMessage(role, platform) }, 403);
   }
 
-  const { password_hash: _ph, ...user } = row;
+  if (row.email_verified === false) {
+    return c.json(
+      {
+        detail:
+          "Email belum diverifikasi. Silakan masukkan kode 6 digit yang dikirim ke email Anda.",
+        code: "EMAIL_NOT_VERIFIED",
+        email: row.email,
+      },
+      403,
+    );
+  }
+
+  const { password_hash: _ph, email_verified: _ev, ...user } = row;
   const tokens = await issueSession(user, platform);
   return c.json({ user, ...tokens });
 });
@@ -369,10 +670,7 @@ app.post("/auth/logout", async (c) => {
 
 const changePasswordSchema = z.object({
   current_password: z.string().min(1, "Password saat ini wajib diisi"),
-  new_password: z
-    .string()
-    .min(8, "Password baru minimal 8 karakter")
-    .max(128, "Password baru maksimal 128 karakter"),
+  new_password: z.string().min(1).max(128),
 });
 
 app.post("/auth/change-password", authRateLimit, requireAuth, async (c) => {
@@ -385,6 +683,11 @@ app.post("/auth/change-password", authRateLimit, requireAuth, async (c) => {
       { detail: parsed.error.issues[0]?.message ?? "Data tidak valid" },
       422,
     );
+  }
+
+  const pwError = validateStrongPassword(parsed.data.new_password);
+  if (pwError) {
+    return c.json({ detail: pwError }, 422);
   }
 
   if (parsed.data.current_password === parsed.data.new_password) {
